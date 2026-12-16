@@ -6,17 +6,11 @@ __pycache__/
 # Virtual environments
 .venv/
 venv/
-
-# Environment variables
 .env
 
-# Model weights
-*.pt
-*.pth
-*.keras
-*.h5
-*.safetensors
-*.bin
+# Cache
+.cache/
+*.metadata
 
 # Results
 results/
