@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment variables
+.env
+
+# Model weights
+*.pt
+*.pth
+*.keras
+*.h5
+*.safetensors
+*.bin
+
+# Results
+results/
+
+# Compressed files
+*.zip
+
+# IDE
+.vscode/
+.idea/
