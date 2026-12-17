@@ -1,20 +1,32 @@
-# Application dependencies pinned to the versions in the supplied environment.
+# SafeStep AI runtime dependencies.
+# Python 3.11 or newer (streamlit, numpy and keras all require 3.11+).
+# Install with:  pip install -r requirements.txt
+# Versions are the set this project was built and tested with.
+
+# App
 streamlit==1.66.1
 
-# Image processing and data handling
-opencv-python-headless==5.0.0.93
+# Image processing, dataframes, image I/O
+opencv-python==5.0.0.93
 numpy==2.4.6
 pandas==2.3.3
 pillow==10.4.0
 
-# Object detection and depth estimation
+# Obstacle and road damage detection (ultralytics also needs torchvision)
 ultralytics==8.4.190
+torch==2.14.1
+torchvision==0.29.1
+
+# Relative depth, Depth Anything V2 loaded offline from models/depth_anything_v2
 transformers==4.56.2
 
-# CPU build recorded in the supplied environment
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.14.1+cpu
-
-# Lane segmentation (.keras model)
+# Lane segmentation, Keras 3 model loaded from models/lane_detection.keras
 tensorflow==2.21.0
 keras==3.15.1
+
+# Optional: CPU-only PyTorch wheels, smaller download and no CUDA. Install these
+# before the rest of the file, or replace the two torch lines above with:
+#   pip install torch==2.14.1+cpu torchvision==0.29.1+cpu --index-url https://download.pytorch.org/whl/cpu
+
+# Notebooks only, not needed to run the app:
+#   jupyter matplotlib huggingface_hub roboflow
