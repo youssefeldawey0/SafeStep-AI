@@ -10,8 +10,7 @@ from ultralytics import YOLO
 
 from preprocessing.preprocess import (
     enhance_image,
-    calculate_histogram,
-    detect_edges
+    calculate_histogram
 )
 
 
@@ -576,7 +575,6 @@ with st.sidebar:
     road_input = st.radio("Road model input", ["original", "enhanced"])
     depth_stat = st.selectbox("Depth region statistic", ["Median", "75th percentile"])
     robust_depth = st.checkbox("Robust depth normalization", True)
-    extra_enhance = st.checkbox("Use adaptive gamma / CLAHE (auto mode)", True)
     show_labels = st.checkbox(
         "Show class labels", True
     )
@@ -630,12 +628,6 @@ with st.sidebar:
 
     st.header("DIP Enhancement Lab")
 
-    dip_mode = st.radio(
-        "Enhancement mode",
-        ["auto", "manual", "off"],
-        horizontal=True
-    )
-
     dip_strength = st.slider(
         "Enhancement strength",
         0.0, 1.0, 0.5, 0.05
@@ -646,27 +638,28 @@ with st.sidebar:
     # ==========================================
 
     st.subheader("1. Noise Reduction")
-    ds = st.slider("Denoising strength",0.0,1.0,0.5,0.05,disabled=dip_mode != "manual")
 
     noise_type = st.selectbox(
-        "Noise type",
+        "Noise type / filter group",
         [
-            "auto",
+            "all",
             "impulse",
             "gaussian",
             "speckle",
             "none"
-        ],
-        disabled=dip_mode == "off"
+        ]
     )
 
     noise_methods = {
 
-        "auto": [
+        "all": [
             "none",
             "median",
+            "mean",
             "weighted_mean",
             "gaussian",
+            "min",
+            "max",
             "frost",
             "lee",
             "kuan",
@@ -675,10 +668,11 @@ with st.sidebar:
         ],
 
         "impulse": [
-            "median", "none"
+            "median", "min", "max", "none"
         ],
 
         "gaussian": [
+            "mean",
             "weighted_mean",
             "gaussian",
             "none"
@@ -688,6 +682,10 @@ with st.sidebar:
             "frost",
             "lee",
             "kuan",
+            "mean",
+            "weighted_mean",
+            "gaussian",
+            "median",
             "none"
         ],
 
@@ -696,8 +694,7 @@ with st.sidebar:
 
     dip_denoise = st.selectbox(
         "Denoising filter",
-        noise_methods[noise_type],
-        disabled=dip_mode != "manual"
+        noise_methods[noise_type]
     )
 
     # ==========================================
@@ -705,24 +702,21 @@ with st.sidebar:
     # ==========================================
 
     st.subheader("2. Brightness Enhancement")
-    bs = st.slider("Brightness strength",0.0,1.0,0.5,0.05,disabled=dip_mode != "manual")
 
     dip_brightness = st.selectbox(
         "Brightness method",
         [
             "none",
             "additive",
-            "multiplication", "gamma"
+            "multiplication"
         ],
-        index=1,
-        disabled=dip_mode != "manual"
+        index=1
     )
 
     brightness_direction = st.radio(
         "Brightness direction",
         ["increase", "decrease"],
-        horizontal=True,
-        disabled=dip_mode != "manual"
+        horizontal=True
     )
 
     # ==========================================
@@ -730,19 +724,19 @@ with st.sidebar:
     # ==========================================
 
     st.subheader("3. Contrast Enhancement")
-    cs = st.slider("Contrast strength",0.0,1.0,0.5,0.05,disabled=dip_mode != "manual")
 
     dip_contrast = st.selectbox(
         "Contrast method",
         [
             "none",
             "equalize",
+            "equalize_fullscale",
+            "equalize_opencv",
             "stretch",
             "clahe",
             "multiplication"
         ],
-        index=1,
-        disabled=dip_mode != "manual"
+        index=1
     )
 
     # ==========================================
@@ -750,27 +744,34 @@ with st.sidebar:
     # ==========================================
 
     st.subheader("4. Image Sharpening")
-    ss = st.slider("Sharpening strength",0.0,1.0,0.5,0.05,disabled=dip_mode != "manual")
-    radius = st.slider("Sharpening radius",0.5,4.0,1.6,0.1,disabled=dip_mode != "manual")
-    detail = st.slider("Detail threshold",0,20,3,disabled=dip_mode != "manual")
 
     dip_sharpen = st.selectbox(
         "Sharpening method",
         [
             "none",
             "unsharp",
-            "laplacian", "high_boost"
+            "laplacian",
+            "high_boost",
+            "frequency_highpass"
         ],
-        index=1,
-        disabled=dip_mode != "manual"
+        index=1
     )
 
     # ==========================================
     # Edge Detection
     # ==========================================
 
-    st.subheader("5. Canny Edge Detection")
-    adaptive_canny = st.checkbox("Adaptive Canny thresholds",True,disabled=dip_mode != "auto")
+    st.subheader("5. Edge Detection")
+
+    edge_method = st.selectbox(
+        "Edge detection method",
+        ["canny", "sobel", "prewitt", "roberts"],
+    )
+    edge_threshold = st.slider(
+        "Gradient threshold (Sobel / Prewitt / Roberts)",
+        1, 255, 100,
+        disabled=edge_method == "canny",
+    )
 
     canny_low = st.slider(
         "Canny low threshold",
@@ -883,7 +884,6 @@ try:
         enhanced_bgr, edges, stages, dip_report = (
             enhance_image(
                 original_bgr,
-                mode=dip_mode,
                 denoise=dip_denoise,
                 contrast=dip_contrast,
                 sharpen=dip_sharpen,
@@ -893,11 +893,11 @@ try:
                 noise_type=noise_type,
                 canny_low=canny_low,
                 canny_high=canny_high,
-                denoise_strength=ds, brightness_strength=bs, contrast_strength=cs,
-                sharpen_strength=ss, sharpen_radius=radius, detail_threshold=detail,
-                adaptive_canny=adaptive_canny, extra_enhance=extra_enhance
+                edge_method=edge_method,
+                edge_threshold=edge_threshold
             )
         )
+        canny_low, canny_high = dip_report["canny_thresholds"]
 
 except Exception as exc:
 
@@ -936,13 +936,8 @@ if show_preprocessing:
     st.header("Digital Image Processing Analysis")
 
     st.info(
-        f'Estimated / selected noise type: '
+        f'Selected filter group: '
         f'{dip_report["noise_type"].upper()}'
-    )
-
-    st.caption(
-        "Automatic noise identification is heuristic "
-        "and may misclassify real image noise."
     )
 
     st.write(
@@ -1016,11 +1011,11 @@ if show_preprocessing:
     # Edge detection
     # ==========================================
 
-    st.subheader("Canny Edge Detection")
+    edge_name = dip_report["edge_method"].capitalize()
+    st.subheader(f"{edge_name} Edge Detection")
 
-    actual_low, actual_high = dip_report.get("canny_thresholds", (canny_low,canny_high))
-    st.caption(f"Canny thresholds: {actual_low}, {actual_high}")
-    original_edges = detect_edges(original_bgr, actual_low, actual_high)
+    # Show the exact same method/thresholds for both original and enhanced.
+    original_edges = stages[f"5. {edge_name} edge detection"]["before"]
 
     display_comparison(
         original_edges,
@@ -1042,7 +1037,7 @@ if show_preprocessing:
         download_image(
             "Download Edge Map",
             edges,
-            "canny_edges.png"
+            f"{dip_report['edge_method']}_edges.png"
         )
 
 
