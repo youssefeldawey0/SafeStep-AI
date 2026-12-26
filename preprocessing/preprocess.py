@@ -1,859 +1,534 @@
+"""SafeStep AI — five digital image processing techniques.
+
+Manual: Lab 4, 5, 6, 7 and 9 formulas and OpenCV equivalents.
+Only user-selected manual enhancement is applied.
+
+Input/output: uint8 BGR (OpenCV), same height and width; the edge map is a separate
+grayscale map. No model or network access is required.
+"""
+
 import cv2
 import numpy as np
 
 
-# ==================================================
-# Utility functions
-# ==================================================
+# ============================================================
+# Utilities
+# ============================================================
 
 def to_uint8(image):
-    return np.clip(image, 0, 255).astype(np.uint8)
+    return np.clip(np.rint(image), 0, 255).astype(np.uint8)
 
 
 def get_kernel_size(strength):
-    if strength < 0.35:
-        return 3
-    elif strength < 0.75:
-        return 5
-    return 7
+    return 3 if strength < 0.35 else 5 if strength < 0.75 else 7
 
 
-# ==================================================
-# Image quality metrics
-# ==================================================
+def _strength(value):
+    return float(np.clip(value, 0, 1))
 
-def calculate_entropy(gray):
 
-    hist = cv2.calcHist(
-        [gray], [0], None, [256], [0, 256]
-    ).ravel()
+def _as_bgr(image):
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        raise ValueError("Invalid image")
+    if image.dtype != np.uint8:
+        raise ValueError("Expected uint8 image with values 0 to 255")
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.ndim == 3 and image.shape[2] == 1:
+        return cv2.cvtColor(image[:, :, 0], cv2.COLOR_GRAY2BGR)
+    if image.ndim == 3 and image.shape[2] == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("Expected grayscale, BGR or BGRA image")
+    return image
 
-    probabilities = hist / max(hist.sum(), 1)
-    probabilities = probabilities[probabilities > 0]
 
-    return float(
-        -np.sum(probabilities * np.log2(probabilities))
-    )
+def _gray(image):
+    return cv2.cvtColor(_as_bgr(image), cv2.COLOR_BGR2GRAY)
 
 
-def image_metrics(image):
+def _luminance(image):
+    # Work on luminance to avoid equalizing each color channel separately.
+    return _gray(image).astype(np.float32)
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-    smooth = cv2.medianBlur(gray, 3)
+def _split_luma(image):
+    ycc = cv2.cvtColor(_as_bgr(image), cv2.COLOR_BGR2YCrCb)
+    return ycc[:, :, 0].astype(np.float32), ycc
 
-    residual = (
-        gray.astype(np.float32)
-        - smooth.astype(np.float32)
-    )
 
-    return {
-        "Brightness": float(np.mean(gray)),
-        "Contrast": float(np.std(gray)),
-        "Sharpness": float(
-            cv2.Laplacian(gray, cv2.CV_64F).var()
-        ),
-        "Estimated noise": float(
-            np.median(np.abs(residual)) / 0.6745
-        ),
-        "Entropy": calculate_entropy(gray)
-    }
-
-
-# ==================================================
-# Automatic noise estimation
-# ==================================================
-
-def impulse_mask(image):
-    median = cv2.medianBlur(image, 3)
-    delta = image.astype(np.int16) - median.astype(np.int16)
-    # Detect isolated bright/dark impulses in color channels, including JPEG-softened dots.
-    bright = (image >= 220) & (delta >= 40)
-    dark = (image <= 35) & (delta <= -40)
-    # Softened impulses can be far from 0/255 after resizing.
-    smooth = cv2.GaussianBlur(median, (5, 5), 0)
-    flat = np.abs(median.astype(np.int16) - smooth.astype(np.int16)) < 12
-    return bright | dark | ((np.abs(delta) > 25) & flat)
-
-
-def adaptive_impulse_filter(image, strength):
-    result = image.copy()
-    for _ in range(2 if strength >= .35 else 1):
-        mask = impulse_mask(result)
-        median = cv2.medianBlur(result, 3)
-        result[mask] = median[mask]
-    return result
-
-
-def estimate_noise_type(image):
-
-    if np.mean(np.any(impulse_mask(image), axis=2)) > 0.008:
-        return "impulse"
-
-    gray = cv2.cvtColor(
-        image, cv2.COLOR_BGR2GRAY
-    ).astype(np.float32)
-
-    median = cv2.medianBlur(
-        gray.astype(np.uint8), 3
-    ).astype(np.float32)
-
-    residual = gray - median
-
-    extreme_pixels = (
-        (gray <= 5) | (gray >= 250)
-    )
-
-    isolated_pixels = (
-        np.abs(residual) > 45
-    )
-
-    impulse_ratio = np.mean(
-        extreme_pixels & isolated_pixels
-    )
-
-    noise_sigma = (
-        np.median(np.abs(residual)) / 0.6745
-    )
-
-    if impulse_ratio > 0.005:
-        return "impulse"
-
-    if noise_sigma < 1.5:
-        return "none"
-
-    # Estimate signal-dependent noise
-    local_mean = cv2.blur(gray, (7, 7))
-
-    local_variance = np.maximum(
-        cv2.blur(gray ** 2, (7, 7))
-        - local_mean ** 2,
-        0
-    )
-
-    local_std = np.sqrt(local_variance)
-
-    # Use relatively smooth regions
-    gradient = np.abs(
-        cv2.Laplacian(gray, cv2.CV_32F)
-    )
-
-    mask = (
-        (gradient < np.percentile(gradient, 50))
-        & (local_mean > 15)
-        & (local_mean < 240)
-    )
-
-    means = local_mean[mask]
-    deviations = local_std[mask]
-
-    if (
-        means.size > 100
-        and np.std(means) > 5
-        and np.std(deviations) > 0.1
-    ):
-
-        correlation = np.corrcoef(
-            means, deviations
-        )[0, 1]
-
-        if np.isfinite(correlation) and correlation > 0.6:
-            return "speckle"
-
-    return "gaussian"
-
-
-# ==================================================
-# 1. Median Filter - Impulse Noise
-# ==================================================
-
-def median_filter(image, strength=0.5):
-
-    k = get_kernel_size(strength)
-
-    return cv2.medianBlur(image, k)
-
-
-# ==================================================
-# 2. Weighted Mean Filter - Gaussian Noise
-# ==================================================
-
-def weighted_mean_filter(image, strength=0.5):
-
-    kernel = np.array([
-        [1, 2, 1],
-        [2, 4, 2],
-        [1, 2, 1]
-    ], dtype=np.float32)
-
-    kernel /= kernel.sum()
-
-    filtered = cv2.filter2D(
-        image, -1, kernel
-    )
-
-    if strength > 0.75:
-        filtered = cv2.filter2D(
-            filtered, -1, kernel
-        )
-
-    return filtered
-
-
-# ==================================================
-# 3. Gaussian Filter - Gaussian Noise
-# ==================================================
-
-def gaussian_filter(image, strength=0.5):
-
-    k = get_kernel_size(strength)
-
-    sigma = 0.5 + 1.5 * strength
-
-    return cv2.GaussianBlur(
-        image, (k, k), sigma
-    )
-
-
-# ==================================================
-# Local statistics for speckle filters
-# ==================================================
-
-def local_statistics(image, kernel_size):
-
-    image = image.astype(np.float32)
-
-    mean = cv2.blur(
-        image, (kernel_size, kernel_size)
-    )
-
-    mean_square = cv2.blur(
-        image ** 2,
-        (kernel_size, kernel_size)
-    )
-
-    variance = np.maximum(
-        mean_square - mean ** 2,
-        0
-    )
-
-    return mean, variance
-
-
-# ==================================================
-# 4. Lee Filter - Speckle Noise
-# ==================================================
-
-def lee_filter(image, strength=0.5):
-
-    image_float = image.astype(np.float32)
-
-    k = get_kernel_size(strength)
-
-    mean, variance = local_statistics(
-        image_float, k
-    )
-
-    noise_cv = 0.05 + 0.25 * strength
-
-    noise_variance = (
-        noise_cv ** 2 * mean ** 2
-    )
-
-    weight = np.clip(
-        (variance - noise_variance)
-        / (variance + 1e-6),
-        0, 1
-    )
-
-    filtered = (
-        mean + weight * (image_float - mean)
-    )
-
-    return to_uint8(filtered)
-
-
-# ==================================================
-# 5. Kuan Filter - Speckle Noise
-# ==================================================
-
-def kuan_filter(image, strength=0.5):
-
-    image_float = image.astype(np.float32)
-
-    k = get_kernel_size(strength)
-
-    mean, variance = local_statistics(
-        image_float, k
-    )
-
-    ci_squared = variance / (
-        mean ** 2 + 1e-6
-    )
-
-    cu_squared = (
-        0.05 + 0.25 * strength
-    ) ** 2
-
-    weight = (
-        1 - cu_squared / (ci_squared + 1e-6)
-    ) / (1 + cu_squared)
-
-    weight = np.clip(weight, 0, 1)
-
-    filtered = (
-        mean + weight * (image_float - mean)
-    )
-
-    return to_uint8(filtered)
-
-
-# ==================================================
-# 6. Frost Filter - Speckle Noise
-# ==================================================
-
-def frost_filter(image, strength=0.5):
-
-    image_float = image.astype(np.float32)
-
-    k = get_kernel_size(strength)
-    radius = k // 2
-
-    mean, variance = local_statistics(
-        image_float, k
-    )
-
-    coefficient = variance / (
-        mean ** 2 + 1e-6
-    )
-
-    damping = 2.0 / max(strength, 0.05)
-
-    padded = cv2.copyMakeBorder(
-        image_float,
-        radius, radius,
-        radius, radius,
-        cv2.BORDER_REFLECT
-    )
-
-    h, w = image.shape[:2]
-
-    weighted_sum = np.zeros_like(image_float)
-    weight_sum = np.zeros_like(image_float)
-
-    for dy in range(-radius, radius + 1):
-
-        for dx in range(-radius, radius + 1):
-
-            distance = np.sqrt(dx ** 2 + dy ** 2)
-
-            weight = np.exp(
-                -damping * coefficient * distance
-            )
-
-            neighbor = padded[
-                radius + dy:radius + dy + h,
-                radius + dx:radius + dx + w
-            ]
-
-            weighted_sum += weight * neighbor
-            weight_sum += weight
-
-    filtered = weighted_sum / (
-        weight_sum + 1e-6
-    )
-
-    return to_uint8(filtered)
-
-
-# ==================================================
-# Additional existing denoising methods
-# ==================================================
-
-def bilateral_filter(image, strength=0.5):
-
-    return cv2.bilateralFilter(
-        image,
-        9,
-        25 + 75 * strength,
-        25 + 75 * strength
-    )
-
-
-def nlmeans_filter(image, strength=0.5):
-
-    h = 3 + 12 * strength
-
-    return cv2.fastNlMeansDenoisingColored(
-        image, None, h, h, 7, 21
-    )
-
-
-# ==================================================
-# Main denoising function
-# ==================================================
-
-def denoise_image(image, method="median", strength=0.5):
-
-    if method == "none" or strength <= 0:
-        return image.copy()
-
-    methods = {
-        "median": median_filter,
-        "weighted_mean": weighted_mean_filter,
-        "gaussian": gaussian_filter,
-        "lee": lee_filter,
-        "kuan": kuan_filter,
-        "frost": frost_filter,
-        "bilateral": bilateral_filter,
-        "nlmeans": nlmeans_filter
-    }
-
-    if method not in methods:
-        return image.copy()
-
-    return methods[method](image, strength)
-
-
-# ==================================================
-# 7. Brightness Enhancement
-# Additive and Multiplication
-# ==================================================
-
-def enhance_brightness(
-    image,
-    strength=0.5,
-    method="additive",
-    direction="increase"
-):
-
-    if method == "none" or strength <= 0:
-        return image.copy()
-
-    # Work on luminance to preserve colors
-    ycrcb = cv2.cvtColor(
-        image, cv2.COLOR_BGR2YCrCb
-    )
-
-    y, cr, cb = cv2.split(ycrcb)
-
-    y_float = y.astype(np.float32)
-
-    sign = 1 if direction == "increase" else -1
-
-    if method == "gamma":
-        gamma = 1 - 0.65 * strength if direction == "increase" else 1 + strength
-        new_y = 255 * (y_float / 255) ** gamma
-    elif method == "additive":
-
-        c = sign * 60 * strength
-
-        new_y = y_float + c
-
-    # g(x,y) = k * f(x,y)
-    elif method == "multiplication":
-
-        if direction == "increase":
-            k = 1 + 0.8 * strength
-        else:
-            k = 1 - 0.5 * strength
-
-        new_y = y_float * k
-
-    else:
-        return image.copy()
-
-    new_y = to_uint8(new_y)
-
-    return cv2.cvtColor(
-        cv2.merge((new_y, cr, cb)),
-        cv2.COLOR_YCrCb2BGR
-    )
-
-
-# ==================================================
-# 8. Contrast Enhancement
-# ==================================================
-
-def enhance_contrast(
-    image,
-    method="equalize",
-    strength=0.5
-):
-
-    if method == "none" or strength <= 0:
-        return image.copy()
-
-    ycrcb = cv2.cvtColor(
-        image, cv2.COLOR_BGR2YCrCb
-    )
-
-    y, cr, cb = cv2.split(ycrcb)
-
-    # Histogram Equalization
-    if method == "equalize":
-
-        new_y = cv2.equalizeHist(y)
-
-    # Contrast Stretching
-    elif method == "stretch":
-
-        low, high = np.percentile(y, (2, 98))
-
-        if high - low < 1:
-            return image.copy()
-
-        new_y = to_uint8(
-            (y.astype(np.float32) - low)
-            * 255 / (high - low)
-        )
-
-    # CLAHE
-    elif method == "clahe":
-
-        clahe = cv2.createCLAHE(
-            clipLimit=2 + 3 * strength,
-            tileGridSize=(8, 8)
-        )
-
-        new_y = clahe.apply(y)
-
-    # Multiplicative contrast
-    elif method == "multiplication":
-
-        k = 1 + strength
-
-        new_y = to_uint8(
-            k * (y.astype(np.float32) - 128)
-            + 128
-        )
-
-    else:
-        return image.copy()
-
-    if method != "multiplication":
-
-        alpha = min(1.0, strength * 2)
-
-        new_y = cv2.addWeighted(
-            y, 1 - alpha,
-            new_y, alpha,
-            0
-        )
-
-    return cv2.cvtColor(
-        cv2.merge((new_y, cr, cb)),
-        cv2.COLOR_YCrCb2BGR
-    )
-
-
-# ==================================================
-# 9. Image Sharpening
-# Unsharp Masking and Laplacian
-# ==================================================
-
-def sharpen_image(image, method="unsharp", strength=0.5, radius=1.6, detail_threshold=3):
-    if method == "none" or strength <= 0:
-        return image.copy()
-    ycc = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
-    y = ycc[:,:,0].astype(np.float32)
-    if method == "laplacian":
-        detail = -cv2.Laplacian(y, cv2.CV_32F, ksize=1)
-        gain = strength * 0.8
-    elif method in ("unsharp", "high_boost"):
-        detail = y - cv2.GaussianBlur(y, (0,0), radius)
-        gain = strength * (3.0 if method == "high_boost" else 2.2)
-    else:
-        return image.copy()
-    detail = np.sign(detail) * np.maximum(np.abs(detail)-detail_threshold, 0)
-    ycc[:,:,0] = to_uint8(y + np.clip(gain * detail, -55, 55))
+def _merge_luma(y, ycc):
+    ycc = ycc.copy()
+    ycc[:, :, 0] = to_uint8(y)
     return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
 
 
-# ==================================================
-# 10. Canny Edge Detection
-# ==================================================
-
-def detect_edges(
-    image,
-    low_threshold=50,
-    high_threshold=150
-):
-
-    gray = cv2.cvtColor(
-        image, cv2.COLOR_BGR2GRAY
-    )
-
-    blurred = cv2.GaussianBlur(
-        gray, (3, 3), 0
-    )
-
-    return cv2.Canny(
-        blurred,
-        low_threshold,
-        high_threshold
-    )
+def _blend(a, b, weight):
+    weight = _strength(weight)
+    return cv2.addWeighted(a, 1 - weight, b, weight, 0)
 
 
-# ==================================================
-# Histogram calculation
-# ==================================================
+def local_statistics(image, kernel_size):
+    f = image.astype(np.float32)
+    mean = cv2.blur(f, (kernel_size, kernel_size))
+    variance = cv2.blur(f * f, (kernel_size, kernel_size)) - mean * mean
+    return mean, np.maximum(variance, 0)
+
+
+# ============================================================
+# MANUAL MODE
+# 1. DENOISING — straightforward course filters
+# ============================================================
+
+def median_filter(image, strength=0.5):
+    # Impulse noise: replace pixel with the median of its neighborhood.
+    return cv2.medianBlur(image, get_kernel_size(strength))
+
+
+def mean_filter(image, strength=0.5):
+    # Lab 6: average all N*N neighbors (replicate padding).
+    k = get_kernel_size(strength)
+    return cv2.blur(image, (k, k), borderType=cv2.BORDER_REPLICATE)
+
+
+def weighted_mean_filter(image, strength=0.5):
+    # Lab 6: K10, exactly the weighted mask used in the notebook.
+    kernel = np.array([[0, 1, 0],
+                       [1, 4, 1],
+                       [0, 1, 2]], dtype=np.float32) / 10.0
+    filtered = cv2.filter2D(image, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+    # At strength=1, output is exactly the lab filter.
+    return _blend(image, filtered, strength)
+
+
+def gaussian_filter(image, strength=0.5):
+    # Lab 6: sigma=0 lets OpenCV choose sigma from kernel size.
+    k = get_kernel_size(strength)
+    return cv2.GaussianBlur(image, (k, k), 0, borderType=cv2.BORDER_REPLICATE)
+
+
+def min_filter(image, strength=0.5):
+    # Lab 6: minimum removes bright (salt) impulses.
+    k = get_kernel_size(strength)
+    kernel = np.ones((k, k), np.uint8)
+    return cv2.erode(image, kernel, borderType=cv2.BORDER_REPLICATE)
+
+
+def max_filter(image, strength=0.5):
+    # Lab 6: maximum removes dark (pepper) impulses.
+    k = get_kernel_size(strength)
+    kernel = np.ones((k, k), np.uint8)
+    return cv2.dilate(image, kernel, borderType=cv2.BORDER_REPLICATE)
+
+
+def _noise_coefficient(image, kernel_size=7):
+    # Estimate the speckle coefficient using relatively homogeneous windows.
+    mean, variance = local_statistics(image, kernel_size)
+    cv = np.sqrt(variance) / np.maximum(mean, 8)
+    valid = (mean > 12) & (mean < 243)
+    samples = cv[valid]
+    return float(np.clip(np.percentile(samples, 30), 0.015, 0.55)) if samples.size else 0.05
+
+
+def lee_filter(image, strength=0.5):
+    # Lee: output = local_mean + W * (pixel - local_mean)
+    # W = max(0, 1 - noise_CV^2 / local_CV^2).
+    f = image.astype(np.float32)
+    mean, var = local_statistics(f, get_kernel_size(strength))
+    ci2 = var / (mean * mean + 1e-6)
+    cu2 = (_noise_coefficient(image) * (0.8 + 0.8 * strength)) ** 2
+    w = np.clip(1 - cu2 / (ci2 + 1e-6), 0, 1)
+    return to_uint8(mean + w * (f - mean))
+
+
+def kuan_filter(image, strength=0.5):
+    # Kuan: Lee-like weight divided by (1 + noise_CV^2).
+    f = image.astype(np.float32)
+    mean, var = local_statistics(f, get_kernel_size(strength))
+    ci2 = var / (mean * mean + 1e-6)
+    cu2 = (_noise_coefficient(image) * (0.8 + 0.8 * strength)) ** 2
+    w = np.clip((1 - cu2 / (ci2 + 1e-6)) / (1 + cu2), 0, 1)
+    return to_uint8(mean + w * (f - mean))
+
+
+def frost_filter(image, strength=0.5):
+    # Frost: nearby pixels receive exponential weights.
+    # Faster decay in high-variance areas preserves edges.
+    f = image.astype(np.float32)
+    k = get_kernel_size(strength)
+    r = k // 2
+    mean, var = local_statistics(f, k)
+    ci2 = var / (mean * mean + 1e-6)
+    damping = (8 - 5 * strength) * ci2
+    padded = cv2.copyMakeBorder(f, r, r, r, r, cv2.BORDER_REFLECT)
+    h, w = f.shape[:2]
+    sums = np.zeros_like(f)
+    weights = np.zeros_like(f)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            weight = np.exp(-damping * np.hypot(dx, dy))
+            neighbor = padded[r + dy:r + dy + h, r + dx:r + dx + w]
+            sums += weight * neighbor
+            weights += weight
+    return to_uint8(sums / (weights + 1e-6))
+
+
+def bilateral_filter(image, strength=0.5):
+    # Optional edge-preserving filter.
+    return cv2.bilateralFilter(image, 7, 12 + 40 * strength, 3 + 4 * strength)
+
+
+def nlmeans_filter(image, strength=0.5):
+    # Optional non-local means: average similar patches, not just neighbors.
+    sigma = _robust_noise_sigma(_gray(image))
+    h = float(np.clip(sigma * (0.7 + 0.85 * strength), 2, 32))
+    return cv2.fastNlMeansDenoisingColored(image, None, h, h, 7, 15)
+
+
+def denoise_image(image, method="median", strength=0.5):
+    filters = {
+        "median": median_filter, "mean": mean_filter,
+        "weighted_mean": weighted_mean_filter, "gaussian": gaussian_filter,
+        "min": min_filter, "max": max_filter, "lee": lee_filter,
+        "kuan": kuan_filter, "frost": frost_filter,
+        "bilateral": bilateral_filter, "nlmeans": nlmeans_filter,
+    }
+    strength = _strength(strength)
+    if method == "none" or strength == 0:
+        return image.copy()
+    if method not in filters:
+        raise ValueError(f"Unknown denoising method: {method}")
+    return filters[method](image, strength)
+
+
+# ============================================================
+# 2. BRIGHTNESS — additive and multiplication
+# ============================================================
+
+def enhance_brightness(image, strength=0.5, method="additive",
+                       direction="increase"):
+    strength = _strength(strength)
+    if method == "none" or strength == 0:
+        return image.copy()
+    y, ycc = _split_luma(image)
+    increase = direction == "increase"
+    if method == "additive":
+        # g(x,y) = f(x,y) + b
+        b = 65 * strength
+        result = y + b if increase else y - b
+    elif method == "multiplication":
+        # g(x,y) = a * f(x,y)
+        a = 1 + 0.8 * strength if increase else 1 - 0.65 * strength
+        result = a * y
+    elif method == "gamma":
+        gamma = 1 - 0.65 * strength if increase else 1 + strength
+        result = 255 * (y / 255) ** gamma
+    else:
+        raise ValueError(f"Unknown brightness method: {method}")
+    return _merge_luma(result, ycc)
+
+
+# ============================================================
+# 3. CONTRAST — histogram equalization, stretching and gain
+# ============================================================
+
+def contrast_stretch(gray, levels=256):
+    # Lab 4: round((L-1)*(r-rmin)/(rmax-rmin)).
+    f = gray.astype(np.float64)
+    rmin, rmax = f.min(), f.max()
+    if rmax == rmin:
+        return f.copy()
+    return np.floor((levels - 1) * (f - rmin) / (rmax - rmin) + 0.5)
+
+
+def my_histogram(gray, levels=256):
+    # Lab 5: H(k) counts pixels of level k.
+    # bincount is the vectorized equivalent of hist[pixel] += 1.
+    return np.bincount(gray.astype(np.int64).ravel(), minlength=levels)
+
+
+def my_equalize(gray, levels=256):
+    # Lab 5: histogram -> PDF -> CDF -> mapping -> output.
+    hist = my_histogram(gray, levels)
+    pdf = hist / gray.size
+    cdf = np.cumsum(pdf)
+    mapping = np.floor((levels - 1) * cdf + 0.5).astype(np.int32)
+    return mapping[gray.astype(np.int64)]
+
+
+def equalize_fullscale(gray, levels=256):
+    # Lab 5, slide 18: cumulative count Q, then stretch those counts.
+    hist = my_histogram(gray, levels)
+    Q = np.cumsum(hist)
+    intermediate = Q[gray.astype(np.int64)]
+    if intermediate.min() == intermediate.max():
+        return gray.copy()
+    return contrast_stretch(intermediate, levels)
+
+
+def enhance_contrast(image, method="equalize", strength=0.5):
+    strength = _strength(strength)
+    if method == "none" or strength == 0:
+        return image.copy()
+
+    # The labs use grayscale images. Use Y (brightness channel) on color
+    # images instead, then put the color channels back for the AI models.
+    y, ycc = _split_luma(image)
+    gray = to_uint8(y)
+    if gray.max() == gray.min():
+        return image.copy()
+
+    if method == "equalize":
+        target = my_equalize(gray)
+    elif method == "equalize_fullscale":
+        target = equalize_fullscale(gray)
+    elif method == "equalize_opencv":
+        target = cv2.equalizeHist(gray)
+    elif method == "stretch":
+        target = contrast_stretch(gray)
+    elif method == "multiplication":
+        # Expand intensity differences around midpoint 128.
+        target = 128 + 2 * (y - 128)
+    elif method == "clahe":
+        target = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    else:
+        raise ValueError(f"Unknown contrast method: {method}")
+
+    # strength=1 gives the full lab result, lower strengths blend gently.
+    return _merge_luma((1 - strength) * y + strength * target, ycc)
+
+
+# ============================================================
+# 4. SHARPENING — unsharp mask and Laplacian
+# ============================================================
+
+def frequency_highpass(gray, cutoff=35):
+    # Lab 9: FFT -> shift -> Gaussian HPF -> inverse FFT.
+    # Reflection padding reduces artifacts at the borders.
+    pad = 64
+    padded = np.pad(gray.astype(np.float32), pad, mode="reflect")
+    F = np.fft.fftshift(np.fft.fft2(padded))
+    rows, cols = padded.shape
+    y, x = np.ogrid[:rows, :cols]
+    D = np.hypot(y - rows // 2, x - cols // 2)
+    # 35 bins in a 640-pixel padded image, scaled for other resolutions.
+    cutoff = max(1.0, cutoff * min(rows, cols) / 640)
+    LPF = np.exp(-D ** 2 / (2 * cutoff ** 2))
+    HPF = 1 - LPF
+    details = np.fft.ifft2(np.fft.ifftshift(F * HPF)).real
+    return details[pad:-pad, pad:-pad]
+
+
+def sharpen_image(image, method="unsharp", strength=0.5, radius=1.6,
+                  detail_threshold=0):
+    strength = _strength(strength)
+    if method == "none" or strength == 0:
+        return image.copy()
+    y, ycc = _split_luma(image)
+    if method in ("unsharp", "high_boost"):
+        # Unsharp mask: mask = original - blurred.
+        blurred = cv2.GaussianBlur(y, (5, 5), max(0.3, float(radius)))
+        mask = y - blurred
+        gain = (2.0 if method == "unsharp" else 3.0) * strength
+    elif method == "laplacian":
+        # g = f - k*Laplacian(f); signed response, no premature clipping.
+        kernel = np.array([[0, 1, 0],
+                           [1, -4, 1],
+                           [0, 1, 0]], dtype=np.float32)
+        mask = -cv2.filter2D(y, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+        gain = 0.55 * strength
+    elif method == "frequency_highpass":
+        # Lab 9: add signed high-frequency details to the original.
+        mask = frequency_highpass(y)
+        gain = 2.0 * strength
+    else:
+        raise ValueError(f"Unknown sharpening method: {method}")
+    if detail_threshold > 0:
+        mask = np.where(np.abs(mask) >= detail_threshold, mask, 0)
+    # g = f + k*mask; clip only the final image.
+    return _merge_luma(y + gain * mask, ycc)
+
+
+# ============================================================
+# 5. EDGE DETECTION — Canny
+# ============================================================
+
+def _thresholds(low, high):
+    low = int(np.clip(low, 0, 254))
+    return low, int(np.clip(high, low + 1, 255))
+
+
+def manual_edge_detection(image, method="canny", low=50, high=150,
+                          threshold=100):
+    # Lab 7: edges are a separate grayscale map, not a model input.
+    gray = _gray(image)
+    if method == "canny":
+        # Same ready-made Canny example as the lab.
+        blurred = cv2.GaussianBlur(gray, (5, 5), 1.4)
+        low, high = _thresholds(low, high)
+        return cv2.Canny(blurred, low, high, L2gradient=True)
+
+    if method == "sobel":
+        Kx = np.array([[-1, 0, 1],
+                       [-2, 0, 2],
+                       [-1, 0, 1]], dtype=np.float32)
+        Ky = Kx.T
+    elif method == "prewitt":
+        Kx = np.array([[-1, 0, 1],
+                       [-1, 0, 1],
+                       [-1, 0, 1]], dtype=np.float32)
+        Ky = Kx.T
+    elif method == "roberts":
+        Kx = np.array([[1, 0], [0, -1]], dtype=np.float32)
+        Ky = np.array([[0, 1], [-1, 0]], dtype=np.float32)
+    else:
+        raise ValueError(f"Unknown edge detection method: {method}")
+
+    # Lab 7: Gx, Gy -> magnitude -> threshold.
+    Gx = cv2.filter2D(gray.astype(np.float32), -1, Kx,
+                      borderType=cv2.BORDER_REPLICATE)
+    Gy = cv2.filter2D(gray.astype(np.float32), -1, Ky,
+                      borderType=cv2.BORDER_REPLICATE)
+    G = np.sqrt(Gx ** 2 + Gy ** 2)
+    return (G >= threshold).astype(np.uint8) * 255
+
+
+# ============================================================
+# IMAGE QUALITY MEASUREMENT (not enhancement)
+# ============================================================
+
+def _robust_noise_sigma(gray):
+    """Approximate additive noise level from mostly smooth image blocks."""
+    g = np.asarray(gray, dtype=np.float32)
+    if g.ndim == 3:
+        g = _luminance(g)
+    if min(g.shape) < 9:
+        return 0.0
+    kernel = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32) / 6
+    response = np.abs(cv2.filter2D(g, -1, kernel))
+    local = cv2.blur(response, (9, 9)) * np.sqrt(np.pi / 2)
+    # Lower percentile resists contamination from real edges and texture.
+    return float(np.percentile(local[4:-4, 4:-4], 20))
+
+
+# ============================================================
+# Histogram and quality metrics
+# ============================================================
 
 def calculate_histogram(image):
-
-    if image.ndim == 3:
-
-        gray = cv2.cvtColor(
-            image, cv2.COLOR_BGR2GRAY
-        )
-
-    else:
-        gray = image
-
-    return cv2.calcHist(
-        [gray], [0], None, [256], [0, 256]
-    ).ravel()
+    return cv2.calcHist([_gray(image)], [0], None, [256], [0, 256]).ravel()
 
 
-# ==================================================
-# Save individual processing stages
-# ==================================================
+def calculate_entropy(gray):
+    counts = calculate_histogram(gray)
+    p = counts[counts > 0] / max(float(counts.sum()), 1)
+    return float(-np.sum(p * np.log2(p)))
+
+
+def image_metrics(image):
+    gray = _gray(image)
+    # Same measurements as the previous dashboard, only for display.
+    g = gray.astype(np.float32)
+    smooth = cv2.GaussianBlur(g, (0, 0), 1.0)
+    gradient = cv2.magnitude(cv2.Sobel(smooth, -1, 1, 0) / 8,
+                             cv2.Sobel(smooth, -1, 0, 1) / 8)
+    return {
+        "Brightness": float(gray.mean()),
+        "Contrast": float(gray.std()),
+        "Sharpness": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
+        "Estimated noise": _robust_noise_sigma(g),
+        "Entropy": calculate_entropy(gray),
+        "Smoothed edge strength": float(np.mean(gradient)),
+        "Clipped pixels (%)": float(np.mean((g <= 3) | (g >= 252))) * 100,
+    }
+
 
 def save_stage(stages, name, before, after):
-
-    stages[name] = {
-        "before": before.copy(),
-        "after": after.copy()
-    }
+    stages[name] = {"before": before.copy(), "after": after.copy()}
 
 
-# ==================================================
-# Main enhancement pipeline
-# ==================================================
+# ============================================================
+# MAIN PIPELINE — five user-selected techniques
+# ============================================================
 
-def enhance_image(
-    image,
-    mode="auto",
-    denoise="none",
-    contrast="none",
-    sharpen="none",
-    strength=0.5,
-    brightness="additive",
-    brightness_direction="increase",
-    noise_type="auto",
-    canny_low=50,
-    canny_high=150,
-    denoise_strength=None, brightness_strength=None, contrast_strength=None,
-    sharpen_strength=None, sharpen_radius=1.6, detail_threshold=3,
-    adaptive_canny=True, extra_enhance=True
-):
+def enhance_image(image, denoise="none", contrast="none",
+                  sharpen="none", strength=0.5, brightness="additive",
+                  brightness_direction="increase", noise_type="all",
+                  canny_low=50, canny_high=150, denoise_strength=None,
+                  brightness_strength=None, contrast_strength=None,
+                  sharpen_strength=None, sharpen_radius=1.6,
+                  detail_threshold=0, edge_method="canny", edge_threshold=100):
+    original = _as_bgr(image).copy()
 
-    if image is None or image.size == 0:
-        raise ValueError("Invalid image")
+    # The main strength slider controls all four enhancement techniques.
+    # An explicit individual strength can optionally override it.
+    strength = _strength(strength)
+    ds, bs, cs, ss = [
+        strength if value is None else _strength(value)
+        for value in (denoise_strength, brightness_strength,
+                      contrast_strength, sharpen_strength)
+    ]
 
-    strength = float(np.clip(strength, 0, 1))
+    # 1. Denoising
+    denoised = denoise_image(original, denoise, ds)
 
-    original = image.copy()
-    enhanced = image.copy()
+    # 2. Brightness enhancement
+    brightened = enhance_brightness(denoised, bs, brightness,
+                                    brightness_direction)
 
-    stages = {}
-    applied = []
+    # 3. Contrast enhancement
+    contrasted = enhance_contrast(brightened, contrast, cs)
 
-    estimated_noise = estimate_noise_type(original)
+    # 4. Sharpening
+    enhanced = sharpen_image(contrasted, sharpen, ss,
+                             sharpen_radius, detail_threshold)
 
-    selected_noise = (
-        estimated_noise
-        if noise_type == "auto"
-        else noise_type
-    )
+    # 5. Edge detection: the map is separate from the enhanced color image.
+    canny_low, canny_high = _thresholds(canny_low, canny_high)
+    edges = manual_edge_detection(enhanced, edge_method, canny_low,
+                                  canny_high, edge_threshold)
+    original_edges = manual_edge_detection(original, edge_method,
+                                           canny_low, canny_high,
+                                           edge_threshold)
 
-    before_metrics = image_metrics(original)
+    # Collect before/after images for the dashboard; no extra enhancement.
+    stages, applied, methods = {}, [], {}
+    steps = [
+        ("denoise", "1. Denoising", denoise, original, denoised),
+        ("brightness", "2. Brightness", brightness, denoised, brightened),
+        ("contrast", "3. Contrast", contrast, brightened, contrasted),
+        ("sharpen", "4. Sharpening", sharpen, contrasted, enhanced),
+    ]
+    for key, title, method, before, after in steps:
+        changed = not np.array_equal(before, after)
+        label = method if changed else "unchanged"
+        save_stage(stages, f"{title} ({label})", before, after)
+        methods[key] = method if changed else "none"
+        if changed:
+            applied.append(f"{title}: {method}")
 
-    # OFF MODE
-    if mode == "off" or (mode == "auto" and strength == 0):
+    edge_name = edge_method.capitalize()
+    save_stage(stages, f"5. {edge_name} edge detection", original_edges, edges)
+    applied.append(f"{edge_name} Edge Detection")
+    save_stage(stages, "Final enhancement", original, enhanced)
 
-        edges = detect_edges(
-            original, canny_low, canny_high
-        )
-
-        return original, edges, stages, {
-            "before": before_metrics,
-            "after": before_metrics.copy(),
-            "applied": [],
-            "noise_type": selected_noise
-        }
-
-    ds, bs, cs, ss = [strength if v is None else float(np.clip(v,0,1)) for v in (denoise_strength, brightness_strength, contrast_strength, sharpen_strength)]
-    if mode == "auto":
-        sigma = before_metrics["Estimated noise"]
-        denoise = {"impulse":"median", "gaussian":"nlmeans", "speckle":"lee"}.get(selected_noise,"none")
-        if sigma < 2 and selected_noise != "impulse":
-            denoise = "none"
-        ds = strength * float(np.clip(sigma / 15, .25, 1))
-        brightness = contrast = sharpen = "none"
-
-    # ==========================================
-    # Stage 1: Denoising
-    # ==========================================
-
-    previous = enhanced.copy()
-
-    if mode == "auto" and selected_noise == "impulse":
-        enhanced = adaptive_impulse_filter(enhanced, strength)
-        denoise = "adaptive median"
-        if image_metrics(enhanced)["Estimated noise"] > 4:
-            enhanced = nlmeans_filter(enhanced, max(.4, strength))
-            denoise += " + nlmeans"
-    else:
-        enhanced = denoise_image(enhanced, method=denoise, strength=ds)
-
-    save_stage(
-        stages,
-        f"1. Denoising ({denoise})",
-        previous,
-        enhanced
-    )
-
-    if denoise != "none":
-        applied.append(f"Denoising: {denoise}")
-
-    # ==========================================
-    # Stage 2: Brightness Enhancement
-    # ==========================================
-
-    previous = enhanced.copy()
-
-    if mode == "auto":
-        gray = cv2.cvtColor(enhanced, cv2.COLOR_BGR2GRAY)
-        median = float(np.median(gray))
-        if median < 100 or median > 195:
-            brightness = "gamma" if extra_enhance else "additive"
-            brightness_direction = "increase" if median < 100 else "decrease"
-            bs = strength * min(1, abs(median-128)/90)
-    enhanced = enhance_brightness(
-        enhanced,
-        strength=bs,
-        method=brightness,
-        direction=brightness_direction
-    )
-
-    save_stage(
-        stages,
-        f"2. Brightness ({brightness})",
-        previous,
-        enhanced
-    )
-
-    if brightness != "none":
-        applied.append(f"Brightness: {brightness}")
-
-    # ==========================================
-    # Stage 3: Contrast Enhancement
-    # ==========================================
-
-    previous = enhanced.copy()
-
-    if mode == "auto":
-        gray = cv2.cvtColor(enhanced, cv2.COLOR_BGR2GRAY)
-        lo, hi = np.percentile(gray, [5,95])
-        if hi-lo < 110:
-            contrast = "clahe" if extra_enhance else "stretch"
-            cs = strength * .6
-    enhanced = enhance_contrast(
-        enhanced,
-        method=contrast,
-        strength=cs
-    )
-
-    save_stage(
-        stages,
-        f"3. Contrast ({contrast})",
-        previous,
-        enhanced
-    )
-
-    if contrast != "none":
-        applied.append(f"Contrast: {contrast}")
-
-    # ==========================================
-    # Stage 4: Image Sharpening
-    # ==========================================
-
-    previous = enhanced.copy()
-
-    if mode == "auto":
-        m = image_metrics(enhanced)
-        if m["Sharpness"] < 250 and m["Estimated noise"] < 7 and m["Contrast"] > 8:
-            sharpen = "unsharp"
-            ss = min(1, strength * 1.3)
-            detail_threshold = max(1, 1.2*m["Estimated noise"])
-    enhanced = sharpen_image(
-        enhanced,
-        method=sharpen,
-        strength=ss, radius=sharpen_radius, detail_threshold=detail_threshold
-    )
-
-    save_stage(
-        stages,
-        f"4. Sharpening ({sharpen})",
-        previous,
-        enhanced
-    )
-
-    if sharpen != "none":
-        applied.append(f"Sharpening: {sharpen}")
-
-    # ==========================================
-    # Stage 5: Canny Edge Detection
-    # ==========================================
-
-    if mode == "auto" and adaptive_canny:
-        g = cv2.GaussianBlur(cv2.cvtColor(enhanced, cv2.COLOR_BGR2GRAY),(3,3),0)
-        mag = cv2.magnitude(cv2.Sobel(g,cv2.CV_32F,1,0),cv2.Sobel(g,cv2.CV_32F,0,1))
-        canny_high = int(np.clip(np.percentile(mag,90),30,255))
-        canny_low = max(1,int(canny_high*.4))
-    original_edges = detect_edges(
-        original,
-        canny_low,
-        canny_high
-    )
-
-    edges = detect_edges(
-        enhanced,
-        canny_low,
-        canny_high
-    )
-
-    save_stage(
-        stages,
-        "5. Canny Edge Detection",
-        original_edges,
-        edges
-    )
-
-    applied.append("Canny Edge Detection")
-
-    # ==========================================
-    # Final Enhancement
-    # ==========================================
-
-    save_stage(
-        stages,
-        "6. Final Enhancement",
-        original,
-        enhanced
-    )
-
-    dip_report = {
-        "before": before_metrics,
+    report = {
+        "before": image_metrics(original),
         "after": image_metrics(enhanced),
         "applied": applied,
-        "noise_type": selected_noise,
-        "denoise_method": denoise,
-        "brightness_method": brightness,
-        "contrast_method": contrast,
-        "sharpen_method": sharpen,
-        "canny_thresholds": (canny_low,canny_high)
+        "noise_type": noise_type,  # only the user-selected filter group
+        "denoise_method": methods["denoise"],
+        "brightness_method": methods["brightness"],
+        "contrast_method": methods["contrast"],
+        "sharpen_method": methods["sharpen"],
+        "canny_thresholds": (canny_low, canny_high),
+        "edge_method": edge_method,
+        "edge_threshold": edge_threshold,
     }
+    return enhanced, edges, stages, report
 
-    return enhanced, edges, stages, dip_report
+
+def preprocess_image(image, **settings):
+    """Optional wrapper for notebooks: returns the manual image and edge map."""
+    enhanced, edges, _, _ = enhance_image(image, **settings)
+    return enhanced, edges
